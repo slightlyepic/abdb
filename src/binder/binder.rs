@@ -19,14 +19,14 @@ use super::{
     scope::Scope,
 };
 
-pub struct Binder<A: Accessor, O: OidAllocator> {
+pub struct Binder<A: Accessor> {
     accessor: Arc<A>,
-    oids: O,
+    oids: Arc<dyn OidAllocator>,
     txn: Txn,
 }
 
-impl<A: Accessor, O: OidAllocator> Binder<A, O> {
-    pub fn new(accessor: Arc<A>, oids: O, txn: Txn) -> Self {
+impl<A: Accessor> Binder<A> {
+    pub fn new(accessor: Arc<A>, oids: Arc<dyn OidAllocator>, txn: Txn) -> Self {
         Self {
             accessor,
             oids,
@@ -36,24 +36,46 @@ impl<A: Accessor, O: OidAllocator> Binder<A, O> {
 
     pub fn bind(&self, stmt: Statement) -> BindResult<BoundStatement> {
         match stmt {
-            Statement::CreateTable(s) => self.bind_create_table(s),
-            Statement::DropTable(s) => self.bind_drop_table(s),
-            Statement::AlterTable(s) => self.bind_alter_table(s),
+            // DDL: Table
+            Statement::CreateTable(s)   => self.bind_create_table(s),
+            Statement::DropTable(s)     => self.bind_drop_table(s),
+            Statement::AlterTable(s)    => self.bind_alter_table(s),
+            
+             // DDL: Index
+            Statement::CreateIndex(s) => self.bind_create_index(s),
+            Statement::DropIndex(s)   => self.bind_drop_index(s),
+            
+
+            // DML
             Statement::Insert(s) => self.bind_insert(s),
             Statement::Select(s) => Ok(BoundStatement::Select(self.bind_select(s)?)),
             Statement::Update(s) => self.bind_update(s),
             Statement::Delete(s) => self.bind_delete(s),
-            Statement::CreateIndex(s) => self.bind_create_index(s),
-            Statement::DropIndex(s) => self.bind_drop_index(s),
+
+            // Misc
+            Statement::DescribeTable(name) => {
+                let table = self.accessor.catalog_get_table_by_name(self.txn.clone(), &name)
+                    .map_err(|_| BindError::UnknownTable(name.clone()))?;
+                let mut columns = self.accessor.catalog_get_table_columns(self.txn.clone(), table.oid)
+                    .map_err(|e| BindError::CatalogError(format!("{:?}", e)))?;
+                columns.sort_by_key(|c| c.position);
+                Ok(BoundStatement::DescribeTable(table, columns))
+            }
+            Statement::ShowTables => Ok(BoundStatement::ShowTables),
+
             Statement::Explain(inner) => Ok(BoundStatement::Explain(Box::new(self.bind(*inner)?))),
-            _ => unreachable!()
+
+            // These are handled in Session::execute_sql and never passed to the binder.
+            Statement::BeginTransaction(_)  => unreachable!(),
+            Statement::Commit               => unreachable!(),
+            Statement::Rollback             => unreachable!(),
         }
     }
 
     fn bind_create_table(&self, stmt: CreateTableStmt) -> BindResult<BoundStatement> {
         let exists = self
             .accessor
-            .catalog_get_table_by_name(self.txn, stmt.name.clone())
+            .catalog_get_table_by_name(self.txn.clone(), &stmt.name)
             .is_ok();
 
         if exists {
@@ -117,7 +139,7 @@ impl<A: Accessor, O: OidAllocator> Binder<A, O> {
     fn bind_drop_table(&self, stmt: DropTableStmt) -> BindResult<BoundStatement> {
         match self
             .accessor
-            .catalog_get_table_by_name(self.txn, stmt.name.clone())
+            .catalog_get_table_by_name(self.txn.clone(), &stmt.name)
         {
             Ok(table) => Ok(BoundStatement::DropTable(BoundDropTable {
                 table_oid: table.oid,
@@ -138,16 +160,20 @@ impl<A: Accessor, O: OidAllocator> Binder<A, O> {
     fn bind_alter_table(&self, stmt: AlterTableStmt) -> BindResult<BoundStatement> {
         let table = self
             .accessor
-            .catalog_get_table_by_name(self.txn, stmt.name.clone())
+            .catalog_get_table_by_name(self.txn.clone(), &stmt.name)
             .map_err(|_| BindError::UnknownTable(stmt.name.clone()))?;
 
         let columns = self
             .accessor
-            .catalog_get_table_columns(self.txn, table.oid)
+            .catalog_get_table_columns(self.txn.clone(), table.oid)
             .map_err(|e| BindError::CatalogError(format!("{e:?}")))?;
 
         let action = match stmt.action {
             AlterTableAction::AddColumn(col_def) => {
+                if columns.iter().any(|c| c.name.eq_ignore_ascii_case(&col_def.name)) {
+                    return Err(BindError::DuplicateName(col_def.name.clone()));
+                }
+
                 let position = columns.len() as u16;
                 let default = col_def
                     .default
@@ -166,16 +192,31 @@ impl<A: Accessor, O: OidAllocator> Binder<A, O> {
                 })
             }
             AlterTableAction::DropColumn(col_name) => {
+                let visible_columns: Vec<_> = columns.iter()
+                    .filter(|c| !c.name.starts_with("__abdb_dropped_"))
+                    .collect();
+
+                if visible_columns.len() == 1 && visible_columns[0].name.eq_ignore_ascii_case(&col_name) {
+                    return Err(BindError::Unsupported(
+                        "cannot drop column: table must have at least one column".to_string()
+                    ));
+                }
+
                 let col = columns
                     .iter()
-                    .find(|c| c.name.eq_ignore_ascii_case(&col_name))
+                    .find(|c| c.name.eq_ignore_ascii_case(&col_name) && !c.name.starts_with("__abdb_dropped_"))
                     .ok_or_else(|| BindError::UnknownColumn(col_name))?;
+
                 BoundAlterAction::DropColumn {
                     column_oid: col.oid,
                     position: col.position,
                 }
             }
             AlterTableAction::RenameColumn { old, new } => {
+                if columns.iter().any(|c| c.name.eq_ignore_ascii_case(&new)) {
+                    return Err(BindError::DuplicateName(new.clone()));
+                }
+
                 let col = columns
                     .iter()
                     .find(|c| c.name.eq_ignore_ascii_case(&old))
@@ -230,7 +271,7 @@ impl<A: Accessor, O: OidAllocator> Binder<A, O> {
 
         let exists = self
             .accessor
-            .catalog_get_index_by_name(self.txn, stmt.name.clone())
+            .catalog_get_index_by_name(self.txn.clone(), &stmt.name)
             .is_ok();
 
         if exists {
@@ -242,12 +283,12 @@ impl<A: Accessor, O: OidAllocator> Binder<A, O> {
 
         let table = self
             .accessor
-            .catalog_get_table_by_name(self.txn, stmt.table.clone())
+            .catalog_get_table_by_name(self.txn.clone(), &stmt.table)
             .map_err(|_| BindError::UnknownTable(stmt.table.clone()))?;
 
         let columns = self
             .accessor
-            .catalog_get_table_columns(self.txn, table.oid)
+            .catalog_get_table_columns(self.txn.clone(), table.oid)
             .map_err(|e| BindError::CatalogError(format!("{e:?}")))?;
 
         let col_name = &stmt.columns[0];
@@ -270,7 +311,7 @@ impl<A: Accessor, O: OidAllocator> Binder<A, O> {
     fn bind_drop_index(&self, stmt: DropIndexStmt) -> BindResult<BoundStatement> {
         match self
             .accessor
-            .catalog_get_index_by_name(self.txn, stmt.name.clone())
+            .catalog_get_index_by_name(self.txn.clone(), &stmt.name)
         {
             Ok(index) => Ok(BoundStatement::DropIndex(BoundDropIndex {
                 index_oid: index.oid,
@@ -291,18 +332,22 @@ impl<A: Accessor, O: OidAllocator> Binder<A, O> {
     fn bind_insert(&self, stmt: InsertStmt) -> BindResult<BoundStatement> {
         let table = self
             .accessor
-            .catalog_get_table_by_name(self.txn, stmt.table.clone())
+            .catalog_get_table_by_name(self.txn.clone(), &stmt.table)
             .map_err(|_| BindError::UnknownTable(stmt.table.clone()))?;
 
         let mut table_columns = self
             .accessor
-            .catalog_get_table_columns(self.txn, table.oid)
+            .catalog_get_table_columns(self.txn.clone(), table.oid)
             .map_err(|e| BindError::CatalogError(format!("{e:?}")))?;
 
         table_columns.sort_by_key(|c| c.position);
 
         let target_columns: Vec<catalog::Column> = match &stmt.columns {
-            None => table_columns.clone(),
+            None => table_columns
+                .iter()
+                .filter(|c| !c.name.starts_with("__abdb_dropped_"))
+                .cloned()
+                .collect(),
             Some(names) => {
                 let mut resolved = Vec::with_capacity(names.len());
                 for name in names {
@@ -362,12 +407,12 @@ impl<A: Accessor, O: OidAllocator> Binder<A, O> {
     fn bind_update(&self, stmt: UpdateStmt) -> BindResult<BoundStatement> {
         let table = self
             .accessor
-            .catalog_get_table_by_name(self.txn, stmt.table.clone())
+            .catalog_get_table_by_name(self.txn.clone(), &stmt.table)
             .map_err(|_| BindError::UnknownTable(stmt.table.clone()))?;
 
         let mut table_columns = self
             .accessor
-            .catalog_get_table_columns(self.txn, table.oid)
+            .catalog_get_table_columns(self.txn.clone(), table.oid)
             .map_err(|e| BindError::CatalogError(format!("{e:?}")))?;
         table_columns.sort_by_key(|c| c.position);
 
@@ -408,12 +453,12 @@ impl<A: Accessor, O: OidAllocator> Binder<A, O> {
     fn bind_delete(&self, stmt: DeleteStmt) -> BindResult<BoundStatement> {
         let table = self
             .accessor
-            .catalog_get_table_by_name(self.txn, stmt.table.clone())
+            .catalog_get_table_by_name(self.txn.clone(), &stmt.table)
             .map_err(|_| BindError::UnknownTable(stmt.table.clone()))?;
 
         let mut table_columns = self
             .accessor
-            .catalog_get_table_columns(self.txn, table.oid)
+            .catalog_get_table_columns(self.txn.clone(), table.oid)
             .map_err(|e| BindError::CatalogError(format!("{e:?}")))?;
         table_columns.sort_by_key(|c| c.position);
 
@@ -460,9 +505,7 @@ impl<A: Accessor, O: OidAllocator> Binder<A, O> {
                 is_left_or_full || is_right_or_full,
             );
 
-            let join_kind = join.kind.clone();
-            let condition =
-                self.bind_join_condition(join.condition, join.kind, &scope, &bound_ref)?;
+            let condition = self.bind_join_condition(join.condition, join.kind, &scope, &bound_ref)?;
 
             bound_joins.push(BoundJoin {
                 kind: translate_join_kind(join.kind),
@@ -492,8 +535,11 @@ impl<A: Accessor, O: OidAllocator> Binder<A, O> {
         let mut projections: Vec<BoundSelectItem> = Vec::new();
         for item in stmt.projections {
             match item {
-                SelectItem::Wildcard => {
+               SelectItem::Wildcard => {
                     for sc in &scope.columns {
+                        if sc.column_name.starts_with("__abdb_dropped_") {
+                            continue;
+                        }
                         projections.push(BoundSelectItem {
                             alias: sc.column_name.clone(),
                             expr: BoundExpr {
@@ -589,11 +635,11 @@ impl<A: Accessor, O: OidAllocator> Binder<A, O> {
             TableRef::Named { name, alias } => {
                 let table = self
                     .accessor
-                    .catalog_get_table_by_name(self.txn, name.clone())
+                    .catalog_get_table_by_name(self.txn.clone(), &name)
                     .map_err(|_| BindError::UnknownTable(name))?;
                 let mut columns = self
                     .accessor
-                    .catalog_get_table_columns(self.txn, table.oid)
+                    .catalog_get_table_columns(self.txn.clone(), table.oid)
                     .map_err(|e| BindError::CatalogError(format!("{e:?}")))?;
                 columns.sort_by_key(|c| c.position);
                 Ok(BoundTableRef::BaseTable {
@@ -788,8 +834,17 @@ impl<A: Accessor, O: OidAllocator> Binder<A, O> {
             }
 
             Expr::BinaryOp { left, op, right } => {
-                let l = self.bind_expr(left, scope)?;
-                let r = self.bind_expr(right, scope)?;
+                let mut l = self.bind_expr(left, scope)?;
+                let mut r = self.bind_expr(right, scope)?;
+
+                // Coerce numeric types to a common wider type so strict equality works
+                if is_numeric(l.data_type) && is_numeric(r.data_type) {
+                    if let Some(common) = wider_numeric(l.data_type, r.data_type) {
+                        l = self.coerce_expr(l, common, "binary op left")?;
+                        r = self.coerce_expr(r, common, "binary op right")?;
+                    }
+                }
+
                 let (dt, nullable) = infer_binary_type(op, &l, &r)?;
                 Ok(BoundExpr {
                     kind: BoundExprKind::BinaryOp {
@@ -1074,12 +1129,42 @@ impl<A: Accessor, O: OidAllocator> Binder<A, O> {
         if expr.data_type == target {
             return Ok(expr);
         }
+        
         if matches!(expr.kind, BoundExprKind::Literal(BoundLiteral::Null)) {
             return Ok(BoundExpr {
                 data_type: target,
                 ..expr
             });
         }
+
+        if let BoundExprKind::Literal(BoundLiteral::Integer(n)) = expr.kind {
+            let fits = match target {
+                DataType::I8  => i8::try_from(n).is_ok(),
+                DataType::I16 => i16::try_from(n).is_ok(),
+                DataType::I32 => i32::try_from(n).is_ok(),
+                DataType::I64 => true,
+                DataType::U8  => u8::try_from(n).is_ok(),
+                DataType::U16 => u16::try_from(n).is_ok(),
+                DataType::U32 => u32::try_from(n).is_ok(),
+                DataType::U64 => n >= 0,
+                DataType::F32 | DataType::F64 => true,
+                _ => false,
+            };
+
+            if fits {
+                return Ok(BoundExpr {
+                    data_type: target,
+                    ..expr
+                });
+            } else {
+                return Err(BindError::TypeMismatch {
+                    expected: target,
+                    found: expr.data_type,
+                    context: format!("literal {} is out of bounds for {} in {}", n, target, context),
+                });
+            }
+        }
+
         if is_numeric(expr.data_type) && is_numeric(target) {
             if numeric_rank(target) >= numeric_rank(expr.data_type) {
                 return Ok(BoundExpr {
@@ -1092,6 +1177,7 @@ impl<A: Accessor, O: OidAllocator> Binder<A, O> {
                 });
             }
         }
+
         Err(BindError::TypeMismatch {
             expected: target,
             found: expr.data_type,

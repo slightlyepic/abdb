@@ -67,6 +67,18 @@ pub trait DiskManager: Send + Sync + 'static {
         &self,
         file_id: aliases::FileId,
     ) -> impl Future<Output = Result<(aliases::LPageId, aliases::PPageId)>> + '_ + Send;
+
+    /// Flush storage metadata (e.g. page directory) to disk.
+    fn flush_metadata(&self) -> impl Future<Output = Result<()>> + '_ + Send;
+
+    /// Pre-initialize a physical page location by allocating an LPageId,
+    /// registering the mapping in the page directory, and writing a zero page
+    /// to disk so subsequent reads succeed. Used to create file-header pages
+    /// at a known physical location (typically offset 0 of a fresh heap file).
+    fn init_page_at_loc(
+        &self,
+        loc: aliases::PPageId,
+    ) -> impl Future<Output = Result<aliases::LPageId>> + '_ + Send;
 }
 
 // ============================================================================
@@ -145,6 +157,16 @@ impl<D: directory::PageDirectory, A: allocator::PageAllocator> DiskManagerImpl<D
     pub fn register_file(&self, file_id: FileId, file_type: FileType) {
         let mut types = self.file_types.write().unwrap();
         types.insert(file_id, file_type);
+        
+        let path = self.file_path(file_id, file_type);
+        let pages = if path.exists() {
+            let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let count = (len / crate::common::constants::PAGE_BUF_SIZE as u64) as u32;
+            if count == 0 { 1 } else { count }
+        } else {
+            1
+        };
+        self.allocator.register_file(file_id, pages);
     }
 
     /// Get the page directory.
@@ -287,6 +309,35 @@ impl<D: directory::PageDirectory, A: allocator::PageAllocator> DiskManager
             self.page_directory.add_page(lpage_id, ppage_id).await?;
 
             Ok((lpage_id, ppage_id))
+        }
+    }
+
+    fn flush_metadata(&self) -> impl Future<Output = Result<()>> + '_ + Send {
+        async move {
+            let next_lpage = self.next_lpage_id.load(Ordering::SeqCst);
+            self.page_directory.update_header_state(next_lpage).await?;
+            self.page_directory.flush_all_dirty().await?;
+            Ok(())
+        }
+    }
+
+    fn init_page_at_loc(
+        &self,
+        loc: PPageId,
+    ) -> impl Future<Output = Result<LPageId>> + '_ + Send {
+        async move {
+            // Allocate a fresh logical page id for this physical location.
+            let lpage_id = self.alloc_lpage_id();
+
+            // Register the mapping so future logical fetches resolve.
+            self.page_directory.add_page(lpage_id, loc).await?;
+
+            // Physically extend the file with a zero page so subsequent
+            // reads do not EOF. Direct write to avoid buffer-pool recursion.
+            let zero = [0u8; crate::common::constants::PAGE_BUF_SIZE];
+            self.write_page_at_loc(loc, &zero).await?;
+
+            Ok(lpage_id)
         }
     }
 }

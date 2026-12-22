@@ -88,10 +88,10 @@ pub trait Accessor: Send + Sync {
     // The accessor will ensure that all catalog pages are always held in memory
     // So catalog operations should essentially be O(1)
 
-    fn catalog_get_table_by_name(&self, txn: Txn, table_name: String) -> Result<catalog::Table>;
+    fn catalog_get_table_by_name(&self, txn: Txn, table_name: &str) -> Result<catalog::Table>;
     fn catalog_get_table_by_oid(&self, txn: Txn, table_oid: aliases::OId)
     -> Result<catalog::Table>;
-    fn catalog_get_index_by_name(&self, txn: Txn, index_name: String) -> Result<catalog::Index>;
+    fn catalog_get_index_by_name(&self, txn: Txn, index_name: &str) -> Result<catalog::Index>;
     fn catalog_get_index_by_oid(&self, txn: Txn, index_oid: aliases::OId)
     -> Result<catalog::Index>;
     fn catalog_get_table_columns(
@@ -99,4 +99,56 @@ pub trait Accessor: Send + Sync {
         txn: Txn,
         table_oid: aliases::OId,
     ) -> Result<Vec<catalog::Column>>;
+
+    fn catalog_get_all_tables(&self, txn: Txn) -> Result<Vec<catalog::Table>>;
+
+
+    /// Create a new table by initializing its heap file and registering in catalog.
+    fn create_table(
+        &self,
+        txn: Txn,
+        table: catalog::Table,
+        columns: Vec<catalog::Column>,
+    ) -> impl Future<Output = Result<()>> + '_ + Send;
+
+    fn drop_table(
+        &self,
+        txn: Txn,
+        table_oid: aliases::OId,
+        table_name: String,
+    ) -> impl Future<Output = Result<()>> + '_ + Send;
+
+    fn add_column(
+        &self,
+        txn: Txn,
+        table_oid: aliases::OId,
+        column: catalog::Column,
+    ) -> impl Future<Output = Result<()>> + '_ + Send;
+
+    fn rename_column(
+        &self,
+        txn: Txn,
+        table_oid: aliases::OId,
+        column_oid: aliases::OId,
+        new_name: String,
+    ) -> impl Future<Output = Result<()>> + '_ + Send;
+
+    fn catalog_get_table_indexes(
+        &self,
+        txn: Txn,
+        table_oid: aliases::OId,
+    ) -> Result<Vec<catalog::Index>>;
+
+    fn create_index(
+        &self,
+        txn: Txn,
+        index: catalog::Index,
+    ) -> impl Future<Output = Result<()>> + '_ + Send;
+
+    fn drop_index(
+        &self,
+        txn: Txn,
+        index_oid: aliases::OId,
+        index_name: String,
+    ) -> impl Future<Output = Result<()>> + '_ + Send;
 }

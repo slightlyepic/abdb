@@ -104,6 +104,32 @@ impl DataType {
     pub fn is_float(&self) -> bool {
         matches!(self, DataType::F32 | DataType::F64)
     }
+
+    /// Convert from u8, returning Bool as default for invalid values.
+    pub fn from_u8(value: u8) -> Self {
+        Self::try_from(value).unwrap_or(DataType::Bool)
+    }
+
+    /// Parse a string into a strongly-typed Value based on this DataType.
+    pub fn parse_string(&self, s: &str) -> Option<Value> {
+        if s.eq_ignore_ascii_case("NULL") || s.is_empty() {
+            return Some(Value::Null);
+        }
+        match self {
+            DataType::Bool => s.parse::<bool>().map(Value::Bool).ok(),
+            DataType::I8 => s.parse::<i8>().map(Value::I8).ok(),
+            DataType::I16 => s.parse::<i16>().map(Value::I16).ok(),
+            DataType::I32 => s.parse::<i32>().map(Value::I32).ok(),
+            DataType::I64 => s.parse::<i64>().map(Value::I64).ok(),
+            DataType::U8 => s.parse::<u8>().map(Value::U8).ok(),
+            DataType::U16 => s.parse::<u16>().map(Value::U16).ok(),
+            DataType::U32 => s.parse::<u32>().map(Value::U32).ok(),
+            DataType::U64 => s.parse::<u64>().map(Value::U64).ok(),
+            DataType::F32 => s.parse::<f32>().map(Value::F32).ok(),
+            DataType::F64 => s.parse::<f64>().map(Value::F64).ok(),
+            DataType::String => Some(Value::String(s.to_string())),
+        }
+    }
 }
 
 impl fmt::Display for DataType {
@@ -178,8 +204,9 @@ impl Value {
 
     /// Attempt to cast this value to the target DataType.
     ///
-    /// Supports widening numeric casts (e.g. I8 -> I64, U16 -> U32, any int -> F64).
-    /// Returns None if the cast is not supported or the value is Null.
+    /// Supports widening and narrowing numeric casts.
+    /// Returns None if the cast is not supported, if the value is out of bounds 
+    /// for the target type, or if the value is Null.
     pub fn cast(&self, target: DataType) -> Option<Value> {
         if self.is_null() {
             return Some(Value::Null);
@@ -189,23 +216,37 @@ impl Value {
             return Some(self.clone());
         }
         match target {
-            DataType::I16 => self.to_i64().map(|v| Value::I16(v as i16)),
-            DataType::I32 => self.to_i64().map(|v| Value::I32(v as i32)),
+            // Signed Integers
+            DataType::I8  => self.to_i64().and_then(|v| i8::try_from(v).ok()).map(Value::I8),
+            DataType::I16 => self.to_i64().and_then(|v| i16::try_from(v).ok()).map(Value::I16),
+            DataType::I32 => self.to_i64().and_then(|v| i32::try_from(v).ok()).map(Value::I32),
             DataType::I64 => self.to_i64().map(Value::I64),
-            DataType::U16 => self.to_u64().map(|v| Value::U16(v as u16)),
-            DataType::U32 => self.to_u64().map(|v| Value::U32(v as u32)),
+            
+            // Unsigned Integers
+            DataType::U8  => self.to_u64().and_then(|v| u8::try_from(v).ok()).map(Value::U8),
+            DataType::U16 => self.to_u64().and_then(|v| u16::try_from(v).ok()).map(Value::U16),
+            DataType::U32 => self.to_u64().and_then(|v| u32::try_from(v).ok()).map(Value::U32),
             DataType::U64 => self.to_u64().map(Value::U64),
+            
+            // Floats (precision loss is standard in SQL casts, so 'as' is acceptable here)
             DataType::F32 => self.to_f64().map(|v| Value::F32(v as f32)),
             DataType::F64 => self.to_f64().map(Value::F64),
+            
+            // Strings
             DataType::String => Some(Value::String(self.to_string())),
+            
+            // Booleans
             DataType::Bool => match self {
-                Value::I8(v) => Some(Value::Bool(*v != 0)),
+                Value::I8(v)  => Some(Value::Bool(*v != 0)),
+                Value::I16(v) => Some(Value::Bool(*v != 0)),
                 Value::I32(v) => Some(Value::Bool(*v != 0)),
                 Value::I64(v) => Some(Value::Bool(*v != 0)),
-                Value::U8(v) => Some(Value::Bool(*v != 0)),
+                Value::U8(v)  => Some(Value::Bool(*v != 0)),
+                Value::U16(v) => Some(Value::Bool(*v != 0)),
+                Value::U32(v) => Some(Value::Bool(*v != 0)),
+                Value::U64(v) => Some(Value::Bool(*v != 0)),
                 _ => None,
             },
-            _ => None,
         }
     }
 
@@ -316,6 +357,55 @@ impl Value {
             DataType::String => Some(Value::String(
                 std::string::String::from_utf8_lossy(data).into_owned(),
             )),
+        }
+    }
+
+    /// Extract as u8, converting if possible.
+    pub fn as_u8(&self) -> Option<u8> {
+        match self {
+            Value::U8(v) => Some(*v),
+            Value::I8(v) if *v >= 0 => Some(*v as u8),
+            Value::Bool(b) => Some(*b as u8),
+            _ => self.to_u64().and_then(|v| u8::try_from(v).ok()),
+        }
+    }
+
+    /// Extract as u16, converting if possible.
+    pub fn as_u16(&self) -> Option<u16> {
+        match self {
+            Value::U16(v) => Some(*v),
+            Value::U8(v) => Some(*v as u16),
+            _ => self.to_u64().and_then(|v| u16::try_from(v).ok()),
+        }
+    }
+
+    /// Extract as u32, converting if possible.
+    pub fn as_u32(&self) -> Option<u32> {
+        match self {
+            Value::U32(v) => Some(*v),
+            Value::U16(v) => Some(*v as u32),
+            Value::U8(v) => Some(*v as u32),
+            _ => self.to_u64().and_then(|v| u32::try_from(v).ok()),
+        }
+    }
+
+    /// Extract as String, converting to string representation.
+    pub fn as_string(&self) -> Option<String> {
+        match self {
+            Value::String(s) => Some(s.clone()),
+            Value::Null => None,
+            other => Some(other.to_string()),
+        }
+    }
+
+    /// Extract as bool.
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Value::Bool(b) => Some(*b),
+            Value::I8(v) => Some(*v != 0),
+            Value::I64(v) => Some(*v != 0),
+            Value::U8(v) => Some(*v != 0),
+            _ => None,
         }
     }
 }

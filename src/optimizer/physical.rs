@@ -32,6 +32,8 @@ pub enum PhysicalPlan {
     AlterTable(BoundAlterTable),
     CreateIndex(BoundCreateIndex),
     DropIndex(BoundDropIndex),
+    DescribeTable(catalog::Table, Vec<catalog::Column>),
+    ShowTables,
     Nothing,
 }
 
@@ -60,6 +62,8 @@ impl PhysicalPlan {
             | PhysicalPlan::AlterTable(_)
             | PhysicalPlan::CreateIndex(_)
             | PhysicalPlan::DropIndex(_)
+            | PhysicalPlan::DescribeTable(_, _)
+            | PhysicalPlan::ShowTables
             | PhysicalPlan::Nothing => Schema::empty(),
         }
     }

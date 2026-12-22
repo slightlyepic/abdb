@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::{
     accessor::Accessor,
-    binder::{BoundExpr, BoundExprKind, BoundJoinCondition, FunctionKind, OutputColumn},
+    binder::{BoundExpr, BoundExprKind, BoundJoinCondition, BoundJoinKind, FunctionKind, OutputColumn},
     catalog,
     common::txn::Txn,
     databox::DataType,
@@ -81,12 +81,20 @@ impl<A: Accessor> Optimizer<A> {
                     let refs = collect_scope_indices(&pred);
                     let all_left = refs.iter().all(|&i| i < left_col_count);
                     let all_right = refs.iter().all(|&i| i >= left_col_count);
-                    if all_left {
-                        left_preds.push(pred);
-                    } else if all_right {
-                        right_preds.push(shift_scope_indices(pred, -(left_col_count as isize)));
-                    } else {
-                        join_preds.push(pred);
+
+                    match join.kind {
+                        BoundJoinKind::Inner => {
+                            if all_left {
+                                left_preds.push(pred);
+                            } else if all_right {
+                                right_preds.push(shift_scope_indices(pred, -(left_col_count as isize)));
+                            } else {
+                                join_preds.push(pred);
+                            }
+                        }
+                        _ => {
+                            join_preds.push(pred);
+                        }
                     }
                 }
 
@@ -195,10 +203,14 @@ impl<A: Accessor> Optimizer<A> {
             LogicalPlan::Nothing => Ok(PhysicalPlan::Nothing),
 
             LogicalPlan::CreateTable(s) => Ok(PhysicalPlan::CreateTable(s)),
-            LogicalPlan::DropTable(s) => Ok(PhysicalPlan::DropTable(s)),
-            LogicalPlan::AlterTable(s) => Ok(PhysicalPlan::AlterTable(s)),
+            LogicalPlan::DropTable(s)   => Ok(PhysicalPlan::DropTable(s)),
+            LogicalPlan::AlterTable(s)  => Ok(PhysicalPlan::AlterTable(s)),
+
             LogicalPlan::CreateIndex(s) => Ok(PhysicalPlan::CreateIndex(s)),
-            LogicalPlan::DropIndex(s) => Ok(PhysicalPlan::DropIndex(s)),
+            LogicalPlan::DropIndex(s)   => Ok(PhysicalPlan::DropIndex(s)),
+
+            LogicalPlan::DescribeTable(t, c) => Ok(PhysicalPlan::DescribeTable(t, c)),
+            LogicalPlan::ShowTables          => Ok(PhysicalPlan::ShowTables),
 
             LogicalPlan::Values(v) => Ok(PhysicalPlan::Values(PhysValues {
                 rows: v.rows,
@@ -434,6 +446,9 @@ impl<A: Accessor> Optimizer<A> {
         table_oid: crate::common::aliases::OId,
         column_oid: crate::common::aliases::OId,
     ) -> Option<catalog::Index> {
+        if let Ok(indexes) = self.accessor.catalog_get_table_indexes(self.txn.clone(), table_oid) {
+            return indexes.into_iter().find(|idx| idx.column_oid == column_oid);
+        }
         None
     }
 }

@@ -3,7 +3,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 use crate::{
     common::{
-        aliases::{DirPageId, FileId, LPageId, Lsn, TxnId},
+        aliases::{DirPageId, FileId, LPageId, Lsn, TxnId, OId},
         constants::PAGE_BUF_SIZE,
     },
     page::{PageType, UberPageHeader, overlays},
@@ -22,10 +22,12 @@ pub struct Data {
     pub magic: [u8; 8],
     pub next_tx_id: TxnId,
     pub last_checkpoint_lsn: Lsn,
-    pub next_page_id: LPageId,
+    pub next_lpage_id: LPageId,
     pub dir_root_page: DirPageId,
+    pub next_dir_page: DirPageId,
     pub next_file_id: FileId,
-    _pad: [u8; 4],
+    pub next_oid: OId,
+    pub _pad: u32,
 }
 
 #[derive(Debug)]
@@ -129,10 +131,12 @@ where
             magic: MAGIC,
             next_tx_id: 1,
             last_checkpoint_lsn: 0,
-            next_page_id: 0,
+            next_lpage_id: 0,
             dir_root_page: 0,
-            next_file_id: 0,
-            _pad: [0; 4],
+            next_dir_page: 1,
+            next_file_id: 100,
+            next_oid: 1000,
+            _pad: 0,
         };
         header_data
             .write_to_prefix(&mut data.as_mut()[UBER_HEADER_SIZE..])

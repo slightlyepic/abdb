@@ -12,7 +12,7 @@ pub struct ColumnDef {
 
 #[derive(Debug, Clone)]
 pub enum Statement {
-    BeginTransaction(IsolationLevel),
+    BeginTransaction(Option<IsolationLevel>),
     Commit,
     Rollback,
 
@@ -24,9 +24,12 @@ pub enum Statement {
     Select(SelectStmt),
     Update(UpdateStmt),
     Delete(DeleteStmt),
-
+    
     CreateIndex(CreateIndexStmt),
     DropIndex(DropIndexStmt),
+    
+    DescribeTable(String),
+    ShowTables,
 
     Explain(Box<Statement>),
 }

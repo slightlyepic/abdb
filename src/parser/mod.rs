@@ -7,7 +7,6 @@ use sqlparser::parser::Parser as SqParser;
 
 use crate::databox::DataType;
 use crate::error::{DbError, Result};
-use crate::session::DEFAULT_ISOLATION_LEVEL;
 use crate::transaction::IsolationLevel;
 use ast::*;
 
@@ -32,15 +31,15 @@ fn translate_statement(stmt: sq::Statement) -> Result<Statement> {
             .. // Rest of these are syntactical variations.
         } => {
             let isolation_level = match modes.as_slice() {
-                [] => DEFAULT_ISOLATION_LEVEL,
+                [] => None,
 
-                [sq::TransactionMode::IsolationLevel(isl)] => match isl {
+                [sq::TransactionMode::IsolationLevel(isl)] => Some(match isl {
                     sq::TransactionIsolationLevel::ReadCommitted    => IsolationLevel::ReadCommitted,
                     sq::TransactionIsolationLevel::ReadUncommitted  => IsolationLevel::ReadUncommitted,
                     sq::TransactionIsolationLevel::RepeatableRead   => IsolationLevel::RepeatableRead,
                     sq::TransactionIsolationLevel::Snapshot         => IsolationLevel::Snapshot,
                     sq::TransactionIsolationLevel::Serializable     => IsolationLevel::Serializable,
-                },
+                }),
 
                 [mode] => {
                     return Err(DbError::Parse(format!(
@@ -166,6 +165,13 @@ fn translate_statement(stmt: sq::Statement) -> Result<Statement> {
                 if_exists,
             }))
         }
+
+        sq::Statement::ExplainTable { table_name, .. } => {
+            let name = table_name.to_string();
+            Ok(Statement::DescribeTable(name))
+        }
+
+        sq::Statement::ShowTables { .. } => Ok(Statement::ShowTables),
 
         sq::Statement::Explain { statement, .. } => {
             let inner = translate_statement(*statement)?;
@@ -410,14 +416,14 @@ fn translate_alter_action(op: &sq::AlterTableOperation) -> Result<AlterTableActi
     }
 }
 
+
 fn translate_insert(insert: sq::Insert) -> Result<Statement> {
-    let table = {
-        let t = insert.table.to_string();
-        if t.trim().is_empty() {
-            return Err(DbError::Parse("INSERT requires a table name".into()));
-        }
-        t
-    };
+    let table = insert.table.to_string();
+    if table.trim().is_empty() {
+        return Err(DbError::Parse("INSERT requires a table name".into()));
+    }
+
+    // (col1, col2) in INSERT INTO table_name (col1, col2)  VALUES (val1, val2);
     let columns = if insert.columns.is_empty() {
         None
     } else {
@@ -430,7 +436,8 @@ fn translate_insert(insert: sq::Insert) -> Result<Statement> {
                 let rows = values
                     .rows
                     .iter()
-                    .map(|row| row.iter().map(translate_expr).collect::<Result<Vec<_>>>())
+                    .map(|row| row.iter().map(translate_expr)
+                    .collect::<Result<Vec<_>>>())
                     .collect::<Result<Vec<_>>>()?;
                 InsertSource::Values(rows)
             }
@@ -454,6 +461,7 @@ fn translate_insert(insert: sq::Insert) -> Result<Statement> {
         source,
     }))
 }
+
 
 fn translate_update(
     table: sq::TableWithJoins,
@@ -683,20 +691,18 @@ fn translate_join(join: &sq::Join) -> Result<Join> {
     let table = translate_table_factor(&join.relation)?;
 
     let (kind, condition) = match &join.join_operator {
-        sq::JoinOperator::Inner(constraint) => {
-            (JoinKind::Inner, translate_join_constraint(constraint)?)
-        }
-        sq::JoinOperator::LeftOuter(constraint) => {
-            (JoinKind::LeftOuter, translate_join_constraint(constraint)?)
-        }
-        sq::JoinOperator::RightOuter(constraint) => {
-            (JoinKind::RightOuter, translate_join_constraint(constraint)?)
-        }
-        sq::JoinOperator::FullOuter(constraint) => {
-            (JoinKind::FullOuter, translate_join_constraint(constraint)?)
-        }
+        sq::JoinOperator::Inner(constraint)     => (JoinKind::Inner,     translate_join_constraint(constraint)?),
+        sq::JoinOperator::FullOuter(constraint) => (JoinKind::FullOuter, translate_join_constraint(constraint)?),
+
+        sq::JoinOperator::LeftOuter(constraint) => (JoinKind::LeftOuter, translate_join_constraint(constraint)?),
+        sq::JoinOperator::Left(constraint)      => (JoinKind::LeftOuter, translate_join_constraint(constraint)?),
+
+        sq::JoinOperator::RightOuter(constraint) => (JoinKind::RightOuter, translate_join_constraint(constraint)?),
+        sq::JoinOperator::Right(constraint)      => (JoinKind::RightOuter, translate_join_constraint(constraint)?),
+
         sq::JoinOperator::CrossJoin(_) => (JoinKind::Cross, JoinCondition::None),
-        sq::JoinOperator::CrossApply => (JoinKind::Cross, JoinCondition::None),
+        sq::JoinOperator::CrossApply   => (JoinKind::Cross, JoinCondition::None),
+
         other => {
             return Err(DbError::Parse(format!(
                 "unsupported join type: {:?}",
